@@ -1,7 +1,9 @@
 package inc.`fun`.joyride.skydive
 
+import android.graphics.Color
 import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -10,6 +12,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.webrtc.*
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Synthetic pixels only. Exercises the packaged engine, codec and peer on the actual phone. */
 class LoopbackTest {
@@ -188,6 +192,178 @@ class LoopbackTest {
             a.dispose()
             b.dispose()
             source.capturerObserver.onCapturerStopped()
+            track.dispose()
+            source.dispose()
+            factory.dispose()
+            egl.release()
+        }
+    }
+
+    @Test fun staticTextureKeepaliveRecoversAfterVoiceStopAndBlocksEpochJump(): Unit = runBlocking {
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
+        val egl = EglBase.create()
+        val epoch = AtomicLong(7)
+        val resizeEpoch = AtomicLong(0)
+        val active = AtomicBoolean(true)
+        val epochs = CaptureEpochs()
+        val decodedCount = AtomicLong(0)
+        val pictures = Channel<Pair<Long, Long>>(Channel.UNLIMITED)
+        val ready = CompletableDeferred<Unit>()
+        val sent = Channel<String>(16)
+        val labels = Channel<String>(8)
+        val calls = SkydiveCalls(context, { sent.trySend(it) }, { ready.complete(Unit) },
+            { ready.completeExceptionally(IllegalStateException("Protocol closed")) }) { method, p, ack ->
+            if (method == "type_text" || method == "skydive_label") labels.trySend(p.getString("text"))
+            ack(true)
+        }
+        val encoder = SkydiveVideo(egl.eglBaseContext, epoch::get, { window, time, w, h ->
+            if (window == epoch.get() && window >= 0) {
+                calls.post("frame", JSONObject().put("frame_id", time).put("input_video_capture_ntp_ms", time)
+                    .put("width", w).put("height", h).put("input_window", window))
+                pictures.trySend(window to time)
+            }
+        }, { ready.completeExceptionally(IllegalStateException("Encoder failed")) }, epochs)
+        assertTrue("No hardware encoder", encoder.supportedCodecs.isNotEmpty())
+        val factory = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
+            .setVideoDecoderFactory(HardwareVideoDecoderFactory(egl.eglBaseContext)).createPeerConnectionFactory()
+        val observer = PeerEvents()
+        val receiver = object : PeerEvents() {
+            override fun onTrack(transceiver: RtpTransceiver) {
+                (transceiver.receiver.track() as? VideoTrack)?.addSink { decodedCount.incrementAndGet() }
+            }
+        }
+        val config = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+        }
+        val a = factory.createPeerConnection(config, observer)!!
+        val b = factory.createPeerConnection(config, receiver)!!
+        listOf(a, b).forEach { it.setAudioPlayout(false); it.setAudioRecording(false) }
+        val source = factory.createVideoSource(true)
+        source.adaptOutputFormat(540, 1212, SkydiveVideo.MAX_FPS)
+        val track = factory.createVideoTrack("screen", source)
+        a.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY))
+        val sender = a.addTransceiver(track, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)).sender
+        SkydiveVideo.configure(sender)
+        val init = DataChannel.Init().apply { negotiated = true; id = 0 }
+        val client = a.createDataChannel("", init)
+        val server = b.createDataChannel("", init)
+        val opened = CompletableDeferred<Unit>()
+        val messages = Channel<String>(16)
+        client.listen(CompletableDeferred()) { calls.post("event", it) }
+        server.listen(opened) { messages.trySend(it) }
+        val helper = SurfaceTextureHelper.create("StaticKeepalive", egl.eglBaseContext)
+        helper.setTextureSize(540, 1212)
+        val surface = Surface(helper.surfaceTexture)
+        val gate = IdleCaptureGate(
+            helper = helper,
+            sink = source.capturerObserver,
+            epochs = epochs,
+            generation = epoch::get,
+            isActive = active::get,
+            resizeEpoch = resizeEpoch::get,
+            isResizing = { false },
+            expectedSize = { 540 to 1212 },
+            intervalMs = 400L
+        )
+        source.setVideoProcessor(gate.processor)
+        fun drawOnce(color: Int) {
+            val canvas = surface.lockHardwareCanvas()
+            try { canvas.drawColor(color) } finally { surface.unlockCanvasAndPost(canvas) }
+        }
+        try {
+            withTimeout(20_000L) {
+                val offer = Description().also { a.createOffer(it, MediaConstraints()) }.await()!!
+                Description().also { a.setLocalDescription(it, offer) }.await()
+                observer.gathered.await()
+                Description().also { b.setRemoteDescription(it, a.localDescription) }.await()
+                val answer = Description().also { b.createAnswer(it, MediaConstraints()) }.await()!!
+                Description().also { b.setLocalDescription(it, answer) }.await()
+                receiver.gathered.await()
+                calls.post("start", JSONObject().put("id", "voice").put("task", "").put("ink", true))
+                Description().also { a.setRemoteDescription(it, b.localDescription) }.await()
+                opened.await()
+                server.text("""{"type":"session.created","session":{"id":"voice"}}""")
+                ready.await()
+                gate.onCapturerStarted(true)
+                helper.startListening { gate.onFrameCaptured(it) }
+
+                // Draw one static frame; never redraw while testing voice-stop recovery.
+                drawOnce(Color.BLUE)
+                val (w1, t1) = pictures.receive()
+                assertEquals(7L, w1)
+                while (decodedCount.get() < 1) delay(25)
+
+                // Voice turn 1: command on t1 succeeds, then computer.stop clears pictures.
+                server.text("""{"type":"computer.commands","batch_seq":0,"updates":[{"op":"ready","command_id":"c1","input_video_capture_ntp_ms":$t1,"command":{"type":"computer.text","text":"first"}}]}""")
+                assertEquals("first", labels.receive())
+                client.text(sent.receive())
+                assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
+
+                server.text("""{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"s1","command":{"type":"computer.stop"}}]}""")
+                client.text(sent.receive())
+                assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
+
+                // Stale timestamp t1 is rejected after voice stop.
+                server.text("""{"type":"computer.commands","batch_seq":2,"updates":[{"op":"ready","command_id":"stale","input_video_capture_ntp_ms":$t1,"command":{"type":"computer.text","text":"stale"}}]}""")
+                client.text(sent.receive())
+                val staleResult = JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0)
+                assertEquals("skipped", staleResult.getString("status"))
+                assertEquals("stale_context", staleResult.getString("code"))
+
+                // Drain any pre-stop frames so t2 is guaranteed to be a post-stop keepalive frame.
+                while (pictures.tryReceive().isSuccess) continue
+                val (w2, t2) = pictures.receive()
+                assertEquals(7L, w2)
+                assertTrue(t2 > t1)
+                server.text("""{"type":"computer.commands","batch_seq":3,"updates":[{"op":"ready","command_id":"c2","input_video_capture_ntp_ms":$t2,"command":{"type":"computer.text","text":"second"}}]}""")
+                assertEquals("second", labels.receive())
+                client.text(sent.receive())
+                assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
+
+                // Generation change 7 -> 8 without a new draw must NOT re-emit old pixels under generation 8.
+                epoch.set(8L)
+                calls.post("interrupt")
+                while (pictures.tryReceive().isSuccess) continue
+                delay(1_100L)
+                while (true) {
+                    val p = pictures.tryReceive().getOrNull() ?: break
+                    assertNotEquals("Old pixels must not be re-authorized under new generation", 8L, p.first)
+                }
+
+                // Transition through blocked (-1) -> 9 without drawing also produces no generation 9 picture.
+                epoch.set(-1L)
+                delay(200L)
+                epoch.set(9L)
+                delay(1_100L)
+                while (true) {
+                    val p = pictures.tryReceive().getOrNull() ?: break
+                    assertNotEquals("Blocked transition must not emit old pixels", 9L, p.first)
+                }
+
+                // A genuine new draw while at generation 9 resumes delivery cleanly.
+                drawOnce(Color.GREEN)
+                var recovered = pictures.receive()
+                while (recovered.first != 9L) recovered = pictures.receive()
+                assertEquals(9L, recovered.first)
+            }
+        } finally {
+            active.set(false)
+            gate.stop()
+            helper.stopListening()
+            source.setVideoProcessor(null)
+            gate.onCapturerStopped()
+            surface.release()
+            helper.dispose()
+            calls.close()
+            client.unregisterObserver()
+            server.unregisterObserver()
+            client.dispose()
+            server.dispose()
+            a.dispose()
+            b.dispose()
+            epochs.clear()
             track.dispose()
             source.dispose()
             factory.dispose()

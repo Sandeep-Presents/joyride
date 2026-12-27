@@ -13,6 +13,7 @@ import org.webrtc.PeerConnection.*
 import org.webrtc.RtpTransceiver.RtpTransceiverDirection.*
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 internal open class PeerEvents : Observer {
     val gathered = CompletableDeferred<Unit>()
@@ -56,6 +57,11 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     private var mic: AudioTrack? = null
     private var texture: SurfaceTextureHelper? = null
     private var capture: ScreenCapturerAndroid? = null
+    private val epochs = CaptureEpochs()
+    private val resizeEpoch = AtomicLong(0L)
+    @Volatile private var resizing = false
+    @Volatile private var expectedSize = size
+    @Volatile private var gate: IdleCaptureGate? = null
     @Volatile private var channel: DataChannel? = null
     @Volatile private var exchange: SkydiveSignaling? = null
     @Volatile private var closed = false
@@ -123,7 +129,7 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                             .put("input_window", epoch).put("frame_id", stamp).put("input_video_capture_ntp_ms", stamp)
                             .put("width", w).put("height", h))
                     }
-                }, { finish("Video encoding failed") })
+                }, { finish("Video encoding failed") }, epochs)
                 stage = "H.264"
                 check(encoder.supportedCodecs.isNotEmpty())
                 val builder = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
@@ -195,13 +201,26 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     // Serialize with activation and shutdown. Resize the existing projection
     // rather than consuming the single-use screen sharing grant again.
     fun resize(next: Pair<Int, Int>) {
+        if (closed) return
+        val epoch = resizeEpoch.incrementAndGet()
+        resizing = true
+        expectedSize = next
+        gate?.invalidateAsync()
         scope.launch {
-            if (closed || next == size) return@launch
+            if (closed) return@launch
+            val changed = next != size
             size = next
             try {
-                video?.adaptOutputFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
-                capture?.changeCaptureFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
-            } catch (_: Exception) { finish("Screen resize failed") }
+                if (changed) {
+                    video?.adaptOutputFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
+                    capture?.changeCaptureFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
+                }
+            } catch (_: Exception) {
+                finish("Screen resize failed")
+                return@launch
+            } finally {
+                if (resizeEpoch.get() == epoch) resizing = false
+            }
         }
     }
 
@@ -210,20 +229,44 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         scope.launch {
             try {
                 if (closed) return@launch
+                val observed = CompletableDeferred<Unit>()
+                main.post {
+                    try { if (!closed) owner.observe() }
+                    finally { observed.complete(Unit) }
+                }
+                observed.await()
+                if (closed) return@launch
+                val currentSize = expectedSize
+                if (currentSize != size) {
+                    size = currentSize
+                    video?.adaptOutputFormat(currentSize.first, currentSize.second, SkydiveVideo.MAX_FPS)
+                }
                 val capturer = ScreenCapturerAndroid(permission, object : MediaProjection.Callback() {
-                    override fun onStop() = finish(null)
+                    override fun onStop() {
+                        live = false
+                        gate?.invalidateAsync()
+                        finish(null)
+                    }
                     override fun onCapturedContentResize(width: Int, height: Int) {
                         main.post { if (!closed) owner.observe() }
                     }
                 })
                 val helper = SurfaceTextureHelper.create("Skydive-screen", egl!!.eglBaseContext)
                 texture = helper
-                val sink = video!!.capturerObserver
-                capturer.initialize(helper, owner, object : CapturerObserver by sink {
-                    override fun onFrameCaptured(frame: VideoFrame) {
-                        if (live && !closed && owner.generation >= 0) sink.onFrameCaptured(frame)
-                    }
-                })
+                val source = video!!
+                val captureGate = IdleCaptureGate(
+                    helper = helper,
+                    sink = source.capturerObserver,
+                    epochs = epochs,
+                    generation = { owner.generation },
+                    isActive = { live && !closed },
+                    resizeEpoch = resizeEpoch::get,
+                    isResizing = { resizing },
+                    expectedSize = { expectedSize }
+                )
+                gate = captureGate
+                source.setVideoProcessor(captureGate.processor)
+                capturer.initialize(helper, owner, captureGate)
                 capture = capturer
                 live = true
                 capturer.startCapture(size.first, size.second, SkydiveVideo.MAX_FPS)
@@ -238,10 +281,14 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         exchange?.close()
         calls.close()
         scope.launch {
+            gate?.stop()
+            gate = null
             mic?.setEnabled(false)
             pc?.setAudioRecording(false)
             runCatching { capture?.stopCapture() }
             capture?.dispose()
+            video?.setVideoProcessor(null)
+            epochs.clear()
             channel?.unregisterObserver()
             channel?.dispose()
             channel = null
